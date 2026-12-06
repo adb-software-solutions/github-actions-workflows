@@ -87,7 +87,7 @@ jobs:
           set -euo pipefail
           oidc_token="$(curl -fsS -G \
             -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            --data-urlencode "audience=https://github.com/adb-software-solutions" \
+            --data-urlencode "audience=https://github.com/${GITHUB_REPOSITORY_OWNER}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r '.value')"
           access_token="$(curl -fsS -X POST \
             "${INFISICAL_API_URL}/api/v1/auth/oidc-auth/login" \
