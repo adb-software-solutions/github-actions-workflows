@@ -180,6 +180,47 @@ application projects. The build steps are the composite action
 `main` keeps its lint and tests; pull requests still prove the Dockerfiles
 build with `docker-build-ci.yml`.
 
+## Cleaning up after a migration
+
+When adb-deploy moves an application to another host
+(`application.migration.from_host`), the old host keeps its stopped
+containers, data and media for rollback. Once the move is verified, a
+separate, manually run caller removes them with `operation:
+cleanup-migration-source`. That runs adb-deploy's
+`cleanup_migration_source.yml` and builds and deploys nothing. adb-deploy
+refuses unless the new host's migration marker records that exact move.
+
+```yaml
+# .github/workflows/cleanup-migration-source.yml
+name: Clean up migration source
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type the application name to remove it from its old host
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  cleanup:
+    if: inputs.confirm == 'example'
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/deploy-application.yml@v1
+    with:
+      application: example
+      operation: cleanup-migration-source
+      infisical-identity-id: <deploy identity>
+      # ...the same Infisical project IDs as the Deploy workflow
+```
+
+Run it from the `deploy` branch (the identity and the Tailscale trust
+credential accept only that branch), then remove `migration:` from the
+definition.
+
 ## Deployment security
 
 `deploy-application.yml` is intentionally more restrictive than the generic CI workflows:
