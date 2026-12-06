@@ -6,6 +6,14 @@ on:
       application:
         type: string
         required: true
+      operation:
+        description: >-
+          deploy (the default) builds and deploys the application.
+          cleanup-migration-source builds nothing and removes the application
+          from the host it was migrated from (adb-deploy
+          cleanup_migration_source.yml), once the move has been verified.
+        type: string
+        default: deploy
       image-tag:
         description: >-
           Image tag to deploy. Empty (the default) builds build-images from this
@@ -87,6 +95,7 @@ jobs:
         id: plan
         shell: bash
         env:
+          OPERATION: ${{ inputs.operation }}
           IMAGE_TAG: ${{ inputs.image-tag }}
           BUILD_IMAGES: ${{ inputs.build-images }}
           REGISTRY_PROJECT: ${{ inputs.infisical-registry-project-id }}
@@ -109,6 +118,14 @@ jobs:
           jq -e 'all(.[]; (.image | type) == "string" and (.image | test("^[a-z0-9][a-z0-9-]*$")))' \
             <<< "${images}" >/dev/null || { echo "Every build image needs a valid image name." >&2; exit 1; }
           count="$(jq 'length' <<< "${images}")"
+          if [[ "${OPERATION}" == cleanup-migration-source ]]; then
+            printf '%s\n' build=false 'images=[]' image-tag= >> "$GITHUB_OUTPUT"
+            echo "Cleaning up the migration source (nothing is built or deployed)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          elif [[ "${OPERATION}" != deploy ]]; then
+            echo "operation must be deploy or cleanup-migration-source." >&2
+            exit 1
+          fi
           if [[ -n "${IMAGE_TAG}" ]]; then
             build=false tag="${IMAGE_TAG}"
           elif [[ "${count}" -gt 0 ]]; then
@@ -197,7 +214,7 @@ jobs:
           optional-build-env-keys: ${{ matrix.build['optional-build-env-keys'] }}
 
   deploy:
-    name: Deploy ${{ inputs.application }}
+    name: ${{ inputs.operation == 'cleanup-migration-source' && 'Clean up migration source of' || 'Deploy' }} ${{ inputs.application }}
     needs: [plan, build]
     # Runs when the build succeeded or was not needed; never after a failed build.
     if: >-
@@ -205,7 +222,7 @@ jobs:
       && (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     outputs:
-      host: ${{ steps.target.outputs.host }}
+      host: ${{ steps.target.outputs.reported-host }}
       containers: ${{ steps.target.outputs.containers }}
     concurrency:
       group: adb-deploy-${{ inputs.application }}
@@ -215,6 +232,7 @@ jobs:
         shell: bash
         env:
           APPLICATION: ${{ inputs.application }}
+          OPERATION: ${{ inputs.operation }}
           IMAGE_TAG: ${{ needs.plan.outputs.image-tag }}
         run: |
           set -euo pipefail
@@ -235,7 +253,7 @@ jobs:
             exit 1
           fi
 
-          if [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+          if [[ "${OPERATION}" == deploy && ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
             echo "Image tag is not a valid Docker tag." >&2
             exit 1
           fi
@@ -293,6 +311,7 @@ jobs:
         shell: bash
         env:
           APPLICATION: ${{ inputs.application }}
+          OPERATION: ${{ inputs.operation }}
           EXTRA_VARS_JSON: ${{ inputs.ansible-extra-vars-json }}
         run: |
           set -euo pipefail
@@ -308,6 +327,20 @@ jobs:
           fi
           echo "Deploying to ${host}."
           echo "host=${host}" >> "$GITHUB_OUTPUT"
+          # A cleanup acts on the host the application was migrated from; the
+          # runner reaches it through the same pool as the application's host.
+          reported="${host}" source=""
+          if [[ "${OPERATION}" == cleanup-migration-source ]]; then
+            source="$(yq -r '.application.migration.from_host // ""' "${definition}")"
+            if [[ ! "${source}" =~ ^[a-z0-9][a-z0-9-]*$ || "${source}" == "${host}" ]]; then
+              echo "${APPLICATION} names no migration source (application.migration.from_host) to clean up." >&2
+              exit 1
+            fi
+            echo "Cleaning up ${APPLICATION} on ${source}."
+            reported="${source}"
+          fi
+          echo "source=${source}" >> "$GITHUB_OUTPUT"
+          echo "reported-host=${reported}" >> "$GITHUB_OUTPUT"
           # The containers that run this deploy's image, for the Slack message.
           # Best effort: an unexpected definition shape never stops a deploy.
           containers="$(yq -o=json '.application.components // []' "${definition}" | jq -r '
@@ -322,6 +355,7 @@ jobs:
         env:
           BOOTSTRAP_PROJECT: ${{ inputs.infisical-deployment-bootstrap-project-id }}
           HOST: ${{ steps.target.outputs.host }}
+          SOURCE: ${{ steps.target.outputs.source }}
         run: |
           set -euo pipefail
           read_secret() {
@@ -344,6 +378,11 @@ jobs:
             exit 1
           fi
           pool="$(jq -r --arg h "${HOST}" '.hosts[$h].pool' "${inventory}")"
+          if [[ -n "${SOURCE}" ]] \
+            && ! jq -e --arg h "${SOURCE}" --arg p "${pool}" '.hosts[$h].pool == $p' "${inventory}" >/dev/null; then
+            echo "${SOURCE} is not a ${pool} deploy target, so this runner cannot reach it." >&2
+            exit 1
+          fi
           jq -e --arg p "${pool}" '.pools[$p].tailscale_client_id' "${inventory}" >/dev/null
           {
             echo "dir=${dir}"
@@ -474,6 +513,7 @@ jobs:
         run: ansible-galaxy collection install -r requirements.yml
 
       - name: Deploy application and infrastructure
+        if: inputs.operation == 'deploy'
         working-directory: adb-deploy
         shell: bash
         env:
@@ -483,6 +523,20 @@ jobs:
           ansible-playbook -i "${IAC_INVENTORY_DIR}/iac_hosts.yml" deploy_application.yml \
             --extra-vars "application_name=${{ inputs.application }}" \
             --extra-vars "deployment_image_tag=${{ needs.plan.outputs.image-tag }}" \
+            --extra-vars "@${{ steps.ansible-vars.outputs.path }}"
+
+      # The definition's templated values (passwords and the like) need the
+      # same variables as a deploy, even though nothing is deployed.
+      - name: Remove the application from its migration source
+        if: inputs.operation == 'cleanup-migration-source'
+        working-directory: adb-deploy
+        shell: bash
+        env:
+          IAC_INVENTORY_DIR: ${{ steps.iac.outputs.dir }}
+        run: |
+          set -euo pipefail
+          ansible-playbook -i "${IAC_INVENTORY_DIR}/iac_hosts.yml" cleanup_migration_source.yml \
+            --extra-vars "application_name=${{ inputs.application }}" \
             --extra-vars "@${{ steps.ansible-vars.outputs.path }}"
 
       - name: Remove temporary deployment material
@@ -533,6 +587,7 @@ jobs:
         shell: bash
         env:
           APPLICATION: ${{ inputs.application }}
+          OPERATION: ${{ inputs.operation }}
           BOOTSTRAP_PROJECT: ${{ inputs.infisical-deployment-bootstrap-project-id }}
           PLAN_RESULT: ${{ needs.plan.result }}
           BUILD_RESULT: ${{ needs.build.result }}
@@ -555,7 +610,15 @@ jobs:
           echo "::add-mask::${webhook}"
 
           results=" ${PLAN_RESULT} ${BUILD_RESULT} ${DEPLOY_RESULT} "
-          if [[ "${DEPLOY_RESULT}" == success ]]; then
+          if [[ "${OPERATION}" == cleanup-migration-source ]]; then
+            if [[ "${DEPLOY_RESULT}" == success ]]; then
+              icon=":broom:" status="removed from its migration source"
+            elif [[ "${results}" == *" cancelled "* ]]; then
+              icon=":white_circle:" status="migration source cleanup cancelled"
+            else
+              icon=":x:" status="migration source cleanup failed"
+            fi
+          elif [[ "${DEPLOY_RESULT}" == success ]]; then
             icon=":white_check_mark:" status="deployed"
           elif [[ "${results}" == *" cancelled "* ]]; then
             icon=":white_circle:" status="deploy cancelled"
