@@ -383,13 +383,19 @@ jobs:
             echo "${SOURCE} is not a ${pool} deploy target, so this runner cannot reach it." >&2
             exit 1
           fi
-          jq -e --arg p "${pool}" '.pools[$p].tailscale_client_id' "${inventory}" >/dev/null
+          # A repository outside the organisation joins with its owner's trust
+          # credential for the pool, if adb-iac records one (same runner tag);
+          # every other repository uses the pool's own.
+          owner="${GITHUB_REPOSITORY_OWNER}"
+          jq -e --arg p "${pool}" --arg o "${owner}" \
+            '.pools[$p] | (.owner_credentials[$o] // .).tailscale_client_id' "${inventory}" >/dev/null
           {
             echo "dir=${dir}"
             echo "pool=${pool}"
             echo "secret=IAC_DEPLOY_SSH_KEY_$(tr 'a-z-' 'A-Z_' <<<"${pool}")"
-            jq -r --arg p "${pool}" '.pools[$p] |
-              "client-id=\(.tailscale_client_id)", "audience=\(.tailscale_audience)", "tag=\(.runner_tag)"' "${inventory}"
+            jq -r --arg p "${pool}" --arg o "${owner}" '.pools[$p] | .runner_tag as $tag
+              | (.owner_credentials[$o] // .)
+              | "client-id=\(.tailscale_client_id)", "audience=\(.tailscale_audience)", "tag=\($tag)"' "${inventory}"
           } >> "$GITHUB_OUTPUT"
 
       # The pool's trust credential only issues this tag to the callers it is
