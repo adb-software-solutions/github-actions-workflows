@@ -1,0 +1,326 @@
+name: Reusable macOS App Release
+
+# Builds, signs (Developer ID), notarises and publishes a macOS app as a
+# GitHub release for a pushed version tag (v1.2.3). Publishes a DMG to
+# install from, and, for Sparkle apps, a zip plus appcast.xml so installed
+# copies update from releases/latest/download/appcast.xml.
+#
+# Every credential comes from Infisical after GitHub OIDC login: the
+# Developer ID certificate and App Store Connect notary key from the shared
+# signing project, the Sparkle EdDSA key from the app's own project.
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: App name, used for the DMG volume, file names and appcast title (e.g. NeonDeck).
+        required: true
+        type: string
+      app-path:
+        description: Path of the .app bundle the build command produces.
+        required: true
+        type: string
+      build-command:
+        description: >-
+          Builds and signs the .app. It gets CODESIGN_IDENTITY (the Developer ID
+          identity), VERSION (the tag without its v) and BUILD_NUMBER (the commit
+          count). It must sign every nested component with the hardened runtime
+          and a secure timestamp.
+        required: false
+        type: string
+        default: scripts/build-app.sh --release
+      runs-on:
+        required: false
+        type: string
+        default: macos-26
+      sparkle:
+        description: Publish a Sparkle appcast and update zip.
+        required: false
+        type: boolean
+        default: true
+      sparkle-bin:
+        description: Directory holding Sparkle's sign_update (SwiftPM puts it in the package's artifacts).
+        required: false
+        type: string
+        default: .build/artifacts/sparkle/Sparkle/bin
+      infisical-identity-id:
+        description: The app's release OIDC identity.
+        required: true
+        type: string
+      infisical-signing-project-id:
+        description: Shared Apple signing project (/developer-id, /app-store-connect).
+        required: true
+        type: string
+      infisical-application-project-id:
+        description: The app's project (/sparkle holds SPARKLE_ED_PRIVATE_KEY).
+        required: false
+        type: string
+        default: ""
+      infisical-api-url:
+        required: false
+        type: string
+        default: https://secrets.adbsoftwaresolutions.co.uk
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    name: Build, notarise and publish
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 60
+    concurrency:
+      group: macos-app-release-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      APP_NAME: ${{ inputs.app-name }}
+      APP_PATH: ${{ inputs.app-path }}
+      SPARKLE: ${{ inputs.sparkle }}
+    steps:
+      - name: Check the trigger
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            echo "::error::Run this for a pushed version tag (refs/tags/v*), not ${GITHUB_REF}."
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is not vMAJOR.MINOR.PATCH[-prerelease]."
+            exit 1
+          fi
+          if [[ "${SPARKLE}" == "true" && -z "${{ inputs.infisical-application-project-id }}" ]]; then
+            echo "::error::Sparkle releases need infisical-application-project-id for the EdDSA key."
+            exit 1
+          fi
+          {
+            echo "VERSION=${version}"
+            echo "SECRETS_DIR=${RUNNER_TEMP}/release-secrets"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Infisical CLI
+        run: npm install --global @infisical/cli
+
+      - name: Authenticate to Infisical
+        shell: bash
+        env:
+          INFISICAL_API_URL: ${{ inputs.infisical-api-url }}
+        run: |
+          set -euo pipefail
+          oidc_token="$(curl -fsS -G \
+            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            --data-urlencode "audience=https://github.com/${GITHUB_REPOSITORY_OWNER}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r '.value')"
+          access_token="$(curl -fsS -X POST \
+            "${INFISICAL_API_URL}/api/v1/auth/oidc-auth/login" \
+            -H 'Content-Type: application/x-www-form-urlencoded' \
+            --data-urlencode "identityId=${{ inputs.infisical-identity-id }}" \
+            --data-urlencode "jwt=${oidc_token}" | jq -r '.accessToken')"
+          test -n "${access_token}" && test "${access_token}" != "null"
+          echo "::add-mask::${access_token}"
+          {
+            echo "INFISICAL_API_URL=${INFISICAL_API_URL}"
+            echo "INFISICAL_TOKEN=${access_token}"
+            echo "INFISICAL_DISABLE_UPDATE_CHECK=true"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch signing credentials
+        shell: bash
+        env:
+          SIGNING_PROJECT_ID: ${{ inputs.infisical-signing-project-id }}
+          APP_PROJECT_ID: ${{ inputs.infisical-application-project-id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "${SECRETS_DIR}"
+          # get PROJECT PATH KEY: the value, which must be non-empty.
+          get() {
+            local value
+            value="$(infisical secrets get "$3" --projectId="$1" --env=prod --path="$2" --plain --silent)"
+            test -n "${value}" || { echo "::error::$3 is empty or missing in $2"; exit 1; }
+            echo "::add-mask::${value}"
+            printf '%s' "${value}"
+          }
+          get "${SIGNING_PROJECT_ID}" /developer-id DEVELOPER_ID_P12_BASE64 | base64 --decode > "${SECRETS_DIR}/developer-id.p12"
+          get "${SIGNING_PROJECT_ID}" /developer-id DEVELOPER_ID_P12_PASSWORD > "${SECRETS_DIR}/developer-id.password"
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_KEY_ID > "${SECRETS_DIR}/asc-key-id"
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_ISSUER_ID > "${SECRETS_DIR}/asc-issuer-id"
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_PRIVATE_KEY_BASE64 | base64 --decode > "${SECRETS_DIR}/asc-key.p8"
+          if [[ "${SPARKLE}" == "true" ]]; then
+            get "${APP_PROJECT_ID}" /sparkle SPARKLE_ED_PRIVATE_KEY > "${SECRETS_DIR}/sparkle-ed-key"
+          fi
+
+      - name: Set up a signing keychain
+        shell: bash
+        run: |
+          set -euo pipefail
+          keychain="${RUNNER_TEMP}/release-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::${password}"
+          security create-keychain -p "${password}" "${keychain}"
+          security set-keychain-settings -lut 3600 "${keychain}"
+          security unlock-keychain -p "${password}" "${keychain}"
+          security import "${SECRETS_DIR}/developer-id.p12" -k "${keychain}" \
+            -P "$(cat "${SECRETS_DIR}/developer-id.password")" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${password}" "${keychain}" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "${keychain}" $(security list-keychains -d user | tr -d '"')
+          identity="$(security find-identity -v -p codesigning "${keychain}" \
+            | awk -F'"' '/Developer ID Application/ { print $2; exit }')"
+          test -n "${identity}" || { echo "::error::No Developer ID Application identity in the certificate."; exit 1; }
+          rm -f "${SECRETS_DIR}/developer-id.p12" "${SECRETS_DIR}/developer-id.password"
+          {
+            echo "SIGNING_KEYCHAIN=${keychain}"
+            echo "CODESIGN_IDENTITY=${identity}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and sign
+        shell: bash
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: |
+          set -euo pipefail
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          export VERSION BUILD_NUMBER CODESIGN_IDENTITY
+          echo "Building ${APP_NAME} ${VERSION} (${BUILD_NUMBER})"
+          bash -c "${BUILD_COMMAND}"
+          test -d "${APP_PATH}" || { echo "::error::${APP_PATH} was not built."; exit 1; }
+          plist="${APP_PATH}/Contents/Info.plist"
+          built="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${plist}")"
+          test "${built}" = "${VERSION}" || { echo "::error::Built version ${built}, tag says ${VERSION}."; exit 1; }
+          echo "BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${plist}")" >> "$GITHUB_ENV"
+          echo "MIN_SYSTEM=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${plist}" 2>/dev/null || true)" >> "$GITHUB_ENV"
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+          details="$(codesign --display --verbose=4 "${APP_PATH}" 2>&1)"
+          grep -q "Authority=Developer ID Application" <<< "${details}" || { echo "::error::Not signed with Developer ID."; exit 1; }
+          grep -q "flags=.*runtime" <<< "${details}" || { echo "::error::Hardened runtime is off."; exit 1; }
+          grep -q "^Timestamp=" <<< "${details}" || { echo "::error::No secure timestamp."; exit 1; }
+
+      - name: Notarise the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          notarise() {
+            local out id status
+            out="$(xcrun notarytool submit "$1" \
+              --key "${SECRETS_DIR}/asc-key.p8" \
+              --key-id "$(cat "${SECRETS_DIR}/asc-key-id")" \
+              --issuer "$(cat "${SECRETS_DIR}/asc-issuer-id")" \
+              --wait --timeout 30m --output-format json)"
+            id="$(jq -r '.id' <<< "${out}")"
+            status="$(jq -r '.status' <<< "${out}")"
+            echo "Notarisation ${id}: ${status}"
+            if [[ "${status}" != "Accepted" ]]; then
+              xcrun notarytool log "${id}" \
+                --key "${SECRETS_DIR}/asc-key.p8" \
+                --key-id "$(cat "${SECRETS_DIR}/asc-key-id")" \
+                --issuer "$(cat "${SECRETS_DIR}/asc-issuer-id")" || true
+              exit 1
+            fi
+          }
+          dist="${RUNNER_TEMP}/release-dist"
+          mkdir -p "${dist}"
+          ditto -c -k --keepParent "${APP_PATH}" "${dist}/notarise.zip"
+          notarise "${dist}/notarise.zip"
+          rm "${dist}/notarise.zip"
+          xcrun stapler staple "${APP_PATH}"
+          spctl --assess --type execute --verbose=2 "${APP_PATH}"
+
+          # Zip for Sparkle updates (the stapled app).
+          zip_name="${APP_NAME}-${VERSION}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${dist}/${zip_name}"
+
+          # DMG to install from: the app and an Applications link.
+          dmg_name="${APP_NAME}-${VERSION}.dmg"
+          staging="${RUNNER_TEMP}/dmg-staging"
+          mkdir -p "${staging}"
+          ditto "${APP_PATH}" "${staging}/$(basename "${APP_PATH}")"
+          ln -s /Applications "${staging}/Applications"
+          hdiutil create -volname "${APP_NAME}" -srcfolder "${staging}" -fs HFS+ -format UDZO -ov "${dist}/${dmg_name}"
+          codesign --force --sign "${CODESIGN_IDENTITY}" --timestamp "${dist}/${dmg_name}"
+          notarise "${dist}/${dmg_name}"
+          xcrun stapler staple "${dist}/${dmg_name}"
+          {
+            echo "DIST=${dist}"
+            echo "ZIP_NAME=${zip_name}"
+            echo "DMG_NAME=${dmg_name}"
+          } >> "$GITHUB_ENV"
+
+      - name: Write the Sparkle appcast
+        if: inputs.sparkle
+        shell: bash
+        env:
+          SPARKLE_BIN: ${{ inputs.sparkle-bin }}
+        run: |
+          set -euo pipefail
+          # sign_update prints: sparkle:edSignature="..." length="..."
+          attrs="$("${SPARKLE_BIN}/sign_update" --ed-key-file "${SECRETS_DIR}/sparkle-ed-key" "${DIST}/${ZIP_NAME}")"
+          grep -q 'sparkle:edSignature=' <<< "${attrs}" || { echo "::error::sign_update gave no signature."; exit 1; }
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${ZIP_NAME}"
+          notes="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          min=""
+          [[ -n "${MIN_SYSTEM}" ]] && min="<sparkle:minimumSystemVersion>${MIN_SYSTEM}</sparkle:minimumSystemVersion>"
+          cat > "${DIST}/appcast.xml" <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+            <channel>
+              <title>${APP_NAME}</title>
+              <item>
+                <title>${APP_NAME} ${VERSION}</title>
+                <pubDate>$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')</pubDate>
+                <sparkle:version>${BUILD_NUMBER}</sparkle:version>
+                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+                ${min}
+                <sparkle:fullReleaseNotesLink>${notes}</sparkle:fullReleaseNotesLink>
+                <enclosure url="${url}" type="application/octet-stream" ${attrs} />
+              </item>
+            </channel>
+          </rss>
+          XML
+          xmllint --noout "${DIST}/appcast.xml"
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          assets=("${DIST}/${DMG_NAME}")
+          [[ "${SPARKLE}" == "true" ]] && assets+=("${DIST}/${ZIP_NAME}" "${DIST}/appcast.xml")
+          prerelease=false
+          [[ "${VERSION}" == *-* ]] && prerelease=true
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            # Made by hand (or a re-run): attach the files to it.
+            gh release upload "${tag}" "${assets[@]}" --clobber
+          else
+            # Draft first, so releases/latest never points at a release
+            # whose files aren't there yet.
+            gh release create "${tag}" --verify-tag --draft --generate-notes \
+              --title "${APP_NAME} ${VERSION}" --prerelease="${prerelease}"
+            gh release upload "${tag}" "${assets[@]}" --clobber
+            if [[ "${prerelease}" == "true" ]]; then
+              gh release edit "${tag}" --draft=false
+            else
+              gh release edit "${tag}" --draft=false --latest
+            fi
+          fi
+          gh release view "${tag}" --json url --jq '.url'
+
+      - name: Clean up signing material
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "${SIGNING_KEYCHAIN}" || true
+          fi
+          rm -rf "${SECRETS_DIR}"

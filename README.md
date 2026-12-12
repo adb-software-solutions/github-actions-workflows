@@ -33,6 +33,48 @@ These are defaults, not hard requirements. Inputs exist for genuine differences 
 | `docker-build-ci.yml` | Build the same images as `docker-build-push.yml` without logging in to the registry or pushing, so pull requests prove their Dockerfiles still build. |
 | `deploy-application.yml` | Build the application's images from the deploy commit (optional), then authenticate through OIDC, obtain deployment credentials/secrets from Infisical, and invoke `adb-deploy`. |
 | `devcontainer-ci.yml` | Build a repository devcontainer as a CI smoke test. |
+| `macos-app-release.yml` | For a pushed `v*` tag: build a macOS app, sign it with Developer ID, notarise it, and publish a GitHub release with a DMG and, for Sparkle apps, an update zip and `appcast.xml`. |
+
+## macOS app releases
+
+`macos-app-release.yml` releases a Mac app from a version tag. The caller:
+
+```yaml
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/macos-app-release.yml@v1
+    with:
+      app-name: ExampleApp
+      app-path: dist/ExampleApp.app
+      build-command: scripts/build-app.sh --release
+      infisical-identity-id: <app release identity>
+      infisical-signing-project-id: <adb-apple-signing>
+      infisical-application-project-id: <app project>
+```
+
+The build command gets `CODESIGN_IDENTITY` (the Developer ID identity from a temporary keychain), `VERSION` (the tag without its `v`) and `BUILD_NUMBER` (the commit count, so it always rises). It must sign every nested component inside out with `--options runtime --timestamp`. The workflow refuses a build without Developer ID, the hardened runtime or a timestamp, or whose `CFBundleShortVersionString` doesn't match the tag.
+
+Then it notarises and staples the app, zips it for Sparkle, builds a DMG with an Applications link, signs, notarises and staples that, and writes a one-item `appcast.xml` signed with the app's EdDSA key (`sign_update` from the app's SwiftPM Sparkle artifact). The release is created as a draft, given its files, then published as latest, so `releases/latest/download/appcast.xml` never points at a release whose files aren't there yet. Tags with a pre-release suffix (`v1.2.0-beta.1`) become pre-releases, which Sparkle's latest feed ignores. If the release already exists (made by hand), the files are attached to it.
+
+Infisical (env `prod`):
+
+| Project | Path | Secrets |
+| --- | --- | --- |
+| `adb-apple-signing` (shared) | `/developer-id` | `DEVELOPER_ID_P12_BASE64`, `DEVELOPER_ID_P12_PASSWORD` |
+| `adb-apple-signing` (shared) | `/app-store-connect` | `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, `APP_STORE_CONNECT_PRIVATE_KEY_BASE64` (the `.p8`, base64) |
+| the app's project | `/sparkle` | `SPARKLE_ED_PRIVATE_KEY` (from `generate_keys -x`) |
+
+Each Mac app gets a release identity from adb-iac (`macos_release` on its project), bound to the app repository, `refs/tags/v*` and this workflow, with Viewer on the shared signing project and its own project.
 
 ## MongoDB in frontend CI
 
