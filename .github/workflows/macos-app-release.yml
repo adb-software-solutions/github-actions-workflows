@@ -141,21 +141,26 @@ jobs:
           set -euo pipefail
           umask 077
           mkdir -p "${SECRETS_DIR}"
-          # get PROJECT PATH KEY: the value, which must be non-empty.
+          # get PROJECT PATH KEY FILE: writes the value to FILE in the secrets
+          # directory and masks it. Values must be non-empty, single-line.
+          # (The mask command goes to the log, never into the file.)
           get() {
             local value
             value="$(infisical secrets get "$3" --projectId="$1" --env=prod --path="$2" --plain --silent)"
             test -n "${value}" || { echo "::error::$3 is empty or missing in $2"; exit 1; }
             echo "::add-mask::${value}"
-            printf '%s' "${value}"
+            printf '%s' "${value}" > "${SECRETS_DIR}/$4"
           }
-          get "${SIGNING_PROJECT_ID}" /developer-id DEVELOPER_ID_P12_BASE64 | base64 --decode > "${SECRETS_DIR}/developer-id.p12"
-          get "${SIGNING_PROJECT_ID}" /developer-id DEVELOPER_ID_P12_PASSWORD > "${SECRETS_DIR}/developer-id.password"
-          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_KEY_ID > "${SECRETS_DIR}/asc-key-id"
-          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_ISSUER_ID > "${SECRETS_DIR}/asc-issuer-id"
-          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_PRIVATE_KEY_BASE64 | base64 --decode > "${SECRETS_DIR}/asc-key.p8"
+          get "${SIGNING_PROJECT_ID}" /developer-id DEVELOPER_ID_P12_BASE64 developer-id.p12.b64
+          get "${SIGNING_PROJECT_ID}" /developer-id DEVELOPER_ID_P12_PASSWORD developer-id.password
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_KEY_ID asc-key-id
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_ISSUER_ID asc-issuer-id
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_PRIVATE_KEY_BASE64 asc-key.p8.b64
+          base64 --decode -i "${SECRETS_DIR}/developer-id.p12.b64" -o "${SECRETS_DIR}/developer-id.p12"
+          base64 --decode -i "${SECRETS_DIR}/asc-key.p8.b64" -o "${SECRETS_DIR}/asc-key.p8"
+          rm -f "${SECRETS_DIR}"/*.b64
           if [[ "${SPARKLE}" == "true" ]]; then
-            get "${APP_PROJECT_ID}" /sparkle SPARKLE_ED_PRIVATE_KEY > "${SECRETS_DIR}/sparkle-ed-key"
+            get "${APP_PROJECT_ID}" /sparkle SPARKLE_ED_PRIVATE_KEY sparkle-ed-key
           fi
 
       - name: Set up a signing keychain
