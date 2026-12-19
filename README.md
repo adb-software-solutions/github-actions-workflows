@@ -34,6 +34,7 @@ These are defaults, not hard requirements. Inputs exist for genuine differences 
 | `deploy-application.yml` | Build the application's images from the deploy commit (optional), then authenticate through OIDC, obtain deployment credentials/secrets from Infisical, and invoke `adb-deploy`. |
 | `devcontainer-ci.yml` | Build a repository devcontainer as a CI smoke test. |
 | `macos-app-release.yml` | For a pushed `v*` tag: build a macOS app, sign it with Developer ID, notarise it, and publish a GitHub release with a DMG and, for Sparkle apps, an update zip and `appcast.xml`. |
+| `android-app-release.yml` | For a pushed version tag: build a signed Android release APK with the upload key from Infisical, check its certificate and version, and publish a GitHub release with the APK. |
 
 ## macOS app releases
 
@@ -75,6 +76,35 @@ Infisical (env `prod`):
 | the app's project | `/sparkle` | `SPARKLE_ED_PRIVATE_KEY` (from `generate_keys -x`) |
 
 Each Mac app gets a release identity from adb-iac (`macos_release` on its project), bound to the app repository, `refs/tags/v*` and this workflow, with Viewer on the shared signing project and its own project.
+
+## Android app releases
+
+`android-app-release.yml` releases an Android app from a version tag. The caller:
+
+```yaml
+name: Android Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/android-app-release.yml@<sha>
+    with:
+      app-name: ExampleApp
+      certificate-sha256: <SHA-256 of the upload certificate>
+      infisical-identity-id: <app Android release identity>
+      infisical-application-project-id: <project holding the upload key>
+```
+
+The tag is `<tag-prefix>MAJOR.MINOR.PATCH` (`tag-prefix` defaults to `v`; a repository with apps for several platforms can use `android-v`). The build command (default `./gradlew --no-daemon assembleRelease` in `working-directory`) gets `VERSION_NAME`, `VERSION_CODE` (`MAJOR*10000 + MINOR*100 + PATCH`, so it always rises; minor and patch stop at 99), `ANDROID_KEYSTORE_FILE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`, and the app's Gradle signing config reads them. The workflow refuses an APK not signed with `certificate-sha256`, or whose `versionCode`/`versionName` don't match the tag: Android won't update an app signed with a different key, so a missing key must never fall back to the debug one. The release is created as a draft, given `<app-name>-<version>.apk`, then published as latest.
+
+Infisical (env `prod`, `infisical-signing-path`, default `/`): `ANDROID_KEYSTORE_BASE64` (the keystore, base64), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and, if it differs from the keystore password, `ANDROID_KEY_PASSWORD`. Keep the key in a project of its own: the app gets a release identity from adb-iac (`android_release` on that project), bound to the app repository, its tag prefix and this workflow, with Viewer on that project only.
 
 ## MongoDB in frontend CI
 
