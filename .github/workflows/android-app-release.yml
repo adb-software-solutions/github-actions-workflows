@@ -1,0 +1,254 @@
+name: Reusable Android App Release
+
+# Builds a signed release APK for a pushed version tag (v1.2.3, or a
+# caller's own prefix such as android-v1.2.3 in a repository with several
+# apps) and publishes it as a GitHub release.
+#
+# The upload key comes from the app's Infisical project after GitHub OIDC
+# login; it never touches repository secrets. The workflow refuses an APK
+# that isn't signed with the certificate the caller names, so a missing or
+# swapped key can't publish an app that installed copies won't update to.
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: App name, used for the release title and the APK's file name (e.g. Homeflix).
+        required: true
+        type: string
+      tag-prefix:
+        description: The part of the tag before MAJOR.MINOR.PATCH.
+        required: false
+        type: string
+        default: v
+      working-directory:
+        description: The Gradle project (where gradlew is).
+        required: false
+        type: string
+        default: .
+      build-command:
+        description: >-
+          Builds the signed release APK, run in working-directory. It gets
+          VERSION_NAME (the tag without its prefix), VERSION_CODE (MAJOR*10000 +
+          MINOR*100 + PATCH, so it always rises), ANDROID_KEYSTORE_FILE,
+          ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD.
+        required: false
+        type: string
+        default: ./gradlew --no-daemon assembleRelease
+      apk-path:
+        description: The APK the build command produces, relative to working-directory.
+        required: false
+        type: string
+        default: app/build/outputs/apk/release/app-release.apk
+      certificate-sha256:
+        description: >-
+          SHA-256 of the signing certificate (keytool -list -v), colon-separated
+          or plain hex. Releases signed with anything else are refused.
+        required: true
+        type: string
+      java-version:
+        required: false
+        type: string
+        default: "17"
+      infisical-identity-id:
+        description: The app's Android release OIDC identity.
+        required: true
+        type: string
+      infisical-application-project-id:
+        description: The project holding the upload key.
+        required: true
+        type: string
+      infisical-signing-path:
+        description: >-
+          Folder with ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+          ANDROID_KEY_ALIAS and (optional, defaults to the keystore password)
+          ANDROID_KEY_PASSWORD.
+        required: false
+        type: string
+        default: /
+      infisical-api-url:
+        required: false
+        type: string
+        default: https://secrets.adbsoftwaresolutions.co.uk
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    name: Build, sign and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: android-app-release-${{ github.repository }}-${{ inputs.tag-prefix }}
+      cancel-in-progress: false
+    env:
+      APP_NAME: ${{ inputs.app-name }}
+      TAG_PREFIX: ${{ inputs.tag-prefix }}
+    steps:
+      - name: Check the trigger
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/tags/${TAG_PREFIX}"* ]]; then
+            echo "::error::Run this for a pushed tag (refs/tags/${TAG_PREFIX}*), not ${GITHUB_REF}."
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#"${TAG_PREFIX}"}"
+          if [[ ! "${version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is not ${TAG_PREFIX}MAJOR.MINOR.PATCH."
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
+          if (( 10#${minor} > 99 || 10#${patch} > 99 || 10#${major} > 2099 )); then
+            echo "::error::Minor and patch must be at most 99 (and major at most 2099) to fit a version code."
+            exit 1
+          fi
+          {
+            echo "VERSION_NAME=${version}"
+            echo "VERSION_CODE=$(( 10#${major} * 10000 + 10#${minor} * 100 + 10#${patch} ))"
+            echo "SECRETS_DIR=${RUNNER_TEMP}/release-secrets"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Infisical CLI
+        run: npm install --global @infisical/cli
+
+      - name: Authenticate to Infisical
+        shell: bash
+        env:
+          INFISICAL_API_URL: ${{ inputs.infisical-api-url }}
+        run: |
+          set -euo pipefail
+          oidc_token="$(curl -fsS -G \
+            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            --data-urlencode "audience=https://github.com/${GITHUB_REPOSITORY_OWNER}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r '.value')"
+          access_token="$(curl -fsS -X POST \
+            "${INFISICAL_API_URL}/api/v1/auth/oidc-auth/login" \
+            -H 'Content-Type: application/x-www-form-urlencoded' \
+            --data-urlencode "identityId=${{ inputs.infisical-identity-id }}" \
+            --data-urlencode "jwt=${oidc_token}" | jq -r '.accessToken')"
+          test -n "${access_token}" && test "${access_token}" != "null"
+          echo "::add-mask::${access_token}"
+          {
+            echo "INFISICAL_API_URL=${INFISICAL_API_URL}"
+            echo "INFISICAL_TOKEN=${access_token}"
+            echo "INFISICAL_DISABLE_UPDATE_CHECK=true"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch the upload key
+        shell: bash
+        env:
+          PROJECT_ID: ${{ inputs.infisical-application-project-id }}
+          SIGNING_PATH: ${{ inputs.infisical-signing-path }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "${SECRETS_DIR}"
+          # get KEY FILE [optional]: writes the value to FILE in the secrets
+          # directory and masks it. (The mask command goes to the log, never
+          # into the file.)
+          get() {
+            local value
+            value="$(infisical secrets get "$1" --projectId="${PROJECT_ID}" --env=prod --path="${SIGNING_PATH}" --plain --silent 2>/dev/null || true)"
+            if [[ -z "${value}" ]]; then
+              [[ "${3:-}" == "optional" ]] && return 0
+              echo "::error::$1 is empty or missing in ${SIGNING_PATH}"
+              exit 1
+            fi
+            echo "::add-mask::${value}"
+            printf '%s' "${value}" > "${SECRETS_DIR}/$2"
+          }
+          get ANDROID_KEYSTORE_BASE64 keystore.b64
+          get ANDROID_KEYSTORE_PASSWORD keystore-password
+          get ANDROID_KEY_ALIAS key-alias
+          get ANDROID_KEY_PASSWORD key-password optional
+          [[ -s "${SECRETS_DIR}/key-password" ]] || cp "${SECRETS_DIR}/keystore-password" "${SECRETS_DIR}/key-password"
+          base64 --decode "${SECRETS_DIR}/keystore.b64" > "${SECRETS_DIR}/upload.keystore"
+          rm -f "${SECRETS_DIR}/keystore.b64"
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: |
+          set -euo pipefail
+          ANDROID_KEYSTORE_FILE="${SECRETS_DIR}/upload.keystore"
+          ANDROID_KEYSTORE_PASSWORD="$(cat "${SECRETS_DIR}/keystore-password")"
+          ANDROID_KEY_ALIAS="$(cat "${SECRETS_DIR}/key-alias")"
+          ANDROID_KEY_PASSWORD="$(cat "${SECRETS_DIR}/key-password")"
+          export VERSION_NAME VERSION_CODE ANDROID_KEYSTORE_FILE ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+          echo "Building ${APP_NAME} ${VERSION_NAME} (${VERSION_CODE})"
+          bash -c "${BUILD_COMMAND}"
+
+      - name: Check the APK
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          APK_PATH: ${{ inputs.apk-path }}
+          EXPECTED_CERT: ${{ inputs.certificate-sha256 }}
+        run: |
+          set -euo pipefail
+          test -f "${APK_PATH}" || { echo "::error::${APK_PATH} was not built."; exit 1; }
+          build_tools="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          certs="$("${build_tools}/apksigner" verify --print-certs "${APK_PATH}")"
+          # "Signer #1 certificate SHA-256 digest: …", or "V2 Signer: …" when
+          # minSdk drops the v1 scheme; the first signer is the one that counts.
+          actual="$(sed -n 's/^.*[Ss]igner.* certificate SHA-256 digest: //p' <<< "${certs}" | head -n 1 | tr 'A-F' 'a-f')"
+          expected="$(tr -d ':[:space:]' <<< "${EXPECTED_CERT}" | tr 'A-F' 'a-f')"
+          if [[ -z "${actual}" || "${actual}" != "${expected}" ]]; then
+            echo "::error::The APK is signed with ${actual:-no certificate}, not ${expected}."
+            exit 1
+          fi
+          badging="$("${build_tools}/aapt2" dump badging "${APK_PATH}" | head -n 1)"
+          grep -q "versionCode='${VERSION_CODE}'" <<< "${badging}" || { echo "::error::Built ${badging}; the tag says versionCode ${VERSION_CODE}."; exit 1; }
+          grep -q "versionName='${VERSION_NAME}'" <<< "${badging}" || { echo "::error::Built ${badging}; the tag says versionName ${VERSION_NAME}."; exit 1; }
+          echo "${badging}"
+          dist="${RUNNER_TEMP}/release-dist"
+          mkdir -p "${dist}"
+          apk_name="${APP_NAME}-${VERSION_NAME}.apk"
+          cp "${APK_PATH}" "${dist}/${apk_name}"
+          {
+            echo "DIST=${dist}"
+            echo "APK_NAME=${apk_name}"
+          } >> "$GITHUB_ENV"
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            # Made by hand (or a re-run): attach the APK to it.
+            gh release upload "${tag}" "${DIST}/${APK_NAME}" --clobber
+          else
+            # Draft first, so nothing finds a published release without its APK.
+            gh release create "${tag}" --verify-tag --draft --generate-notes \
+              --title "${APP_NAME} ${VERSION_NAME}"
+            gh release upload "${tag}" "${DIST}/${APK_NAME}" --clobber
+            gh release edit "${tag}" --draft=false --latest
+          fi
+          gh release view "${tag}" --json url --jq '.url'
+
+      - name: Clean up signing material
+        if: always()
+        shell: bash
+        run: rm -rf "${SECRETS_DIR:-/nonexistent}"
