@@ -34,6 +34,7 @@ These are defaults, not hard requirements. Inputs exist for genuine differences 
 | `deploy-application.yml` | Build the application's images from the deploy commit (optional), then authenticate through OIDC, obtain deployment credentials/secrets from Infisical, and invoke `adb-deploy`. |
 | `devcontainer-ci.yml` | Build a repository devcontainer as a CI smoke test. |
 | `macos-app-release.yml` | For a pushed `v*` tag: build a macOS app, sign it with Developer ID, notarise it, and publish a GitHub release with a DMG and, for Sparkle apps, an update zip and `appcast.xml`. |
+| `ios-app-release.yml` | For a pushed version tag: build an iOS app, sign it for the App Store with the shared Apple Distribution certificate, and upload it to App Store Connect (TestFlight). |
 | `android-app-release.yml` | For a pushed version tag: build a signed Android release APK with the upload key from Infisical, check its certificate and version, and publish a GitHub release with the APK. |
 | `godot-ci.yml` | Import a Godot project on a headless runner and run its tests. |
 | `godot-release.yml` | Build a Godot game for Windows, Linux and macOS and, for a pushed `v*` tag, sign and notarise the Mac app and publish them all as a GitHub release. |
@@ -125,6 +126,55 @@ The game needs an `export_presets.cfg` with presets called `Windows`, `Linux` an
 All three platforms are exported on one Linux runner, and the Linux build is started headless to catch missing files. For a tag, the builds go on a draft release, `macos-app-release.yml` signs, notarises and adds the Mac DMG, and the release is published once everything is there. Run it on a branch (`workflow_dispatch`) to get unsigned builds as artifacts without releasing anything. Windows builds are not signed, so SmartScreen warns about them.
 
 The game gets its release identity from adb-iac (`macos_release` on its project), the same as any Mac app: the signing job runs from `macos-app-release.yml`, which is what the identity is bound to. Games in C# or with native extensions would also need entitlements, which this doesn't support yet.
+
+## iOS app releases
+
+`ios-app-release.yml` uploads an iPhone/iPad app to App Store Connect from a version tag. The build then appears in TestFlight; submitting it for review stays a manual step. The caller:
+
+```yaml
+name: iOS Release
+
+on:
+  push:
+    tags: ["ios-v*"]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/ios-app-release.yml@<sha>
+    with:
+      app-name: ExampleApp
+      bundle-id: com.example.app
+      team-id: <Apple team ID>
+      tag-prefix: ios-v
+      project: ExampleApp.xcodeproj
+      scheme: ExampleApp
+      profiles: |
+        com.example.app=APP_PROFILE_BASE64
+        com.example.app.widgets=WIDGETS_PROFILE_BASE64
+      infisical-identity-id: <app iOS release identity>
+      infisical-signing-project-id: <adb-apple-signing>
+      infisical-application-project-id: <app project>
+```
+
+The tag is `<tag-prefix>MAJOR.MINOR.PATCH`. It sets `MARKETING_VERSION`; `CURRENT_PROJECT_VERSION` is the commit count plus the run attempt (`120.1`), so it rises with each release and a re-run never repeats an uploaded build number. `prepare-command` runs first, for projects that generate their `.xcodeproj`.
+
+The app is compiled before any credential is fetched, then signed when it is exported. An unsigned archive holds no entitlements, so an app with its own (app groups, iCloud, push) needs that step changed first. The workflow refuses a profile that has expired or belongs to another bundle ID, and an app whose signature, bundle ID, version or build number is wrong.
+
+It also makes a GitHub release with notes, never marked latest: a Mac app in the same repository updates from `releases/latest`.
+
+Infisical (env `prod`):
+
+| Project | Path | Secrets |
+| --- | --- | --- |
+| `adb-apple-signing` (shared) | `/apple-distribution` | `APPLE_DISTRIBUTION_P12_BASE64`, `APPLE_DISTRIBUTION_P12_PASSWORD` |
+| `adb-apple-signing` (shared) | `/app-store-connect` | As for macOS; the key needs the Developer role to upload |
+| the app's project | `infisical-profiles-path` (default `/app-store`) | One App Store provisioning profile per bundle ID, base64, under the names given in `profiles` |
+
+The certificate and profiles last a year. Each iOS app gets a release identity from adb-iac (`ios_release` on its project), bound to the app repository, its tag prefix and this workflow, with Viewer on the shared signing project and its own project.
 
 ## Android app releases
 

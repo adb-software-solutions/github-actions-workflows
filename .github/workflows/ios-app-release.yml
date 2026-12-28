@@ -1,0 +1,336 @@
+name: Reusable iOS App Release
+
+# Builds an iOS app for a pushed version tag (v1.2.3, or another tag prefix),
+# signs it for the App Store and uploads it to App Store Connect, where it
+# appears in TestFlight. Submitting a build for review stays a person's
+# decision in App Store Connect.
+#
+# Every credential comes from Infisical after GitHub OIDC login: the Apple
+# Distribution certificate and App Store Connect key from the shared signing
+# project, the App Store provisioning profiles from the app's own project.
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: App name, used for the GitHub release title (e.g. ExampleApp).
+        required: true
+        type: string
+      bundle-id:
+        description: The app's bundle identifier.
+        required: true
+        type: string
+      team-id:
+        description: Apple Developer team identifier.
+        required: true
+        type: string
+      project:
+        description: Path of the .xcodeproj, relative to working-directory.
+        required: true
+        type: string
+      scheme:
+        required: true
+        type: string
+      profiles:
+        description: >-
+          One "<bundle id>=<Infisical secret name>" per line, for the app and
+          each extension. Each secret is an App Store provisioning profile,
+          base64.
+        required: true
+        type: string
+      tag-prefix:
+        description: Text before MAJOR.MINOR.PATCH in release tags, e.g. ios-v.
+        required: false
+        type: string
+        default: v
+      working-directory:
+        required: false
+        type: string
+        default: .
+      prepare-command:
+        description: Runs in working-directory before the build, e.g. to generate the Xcode project.
+        required: false
+        type: string
+        default: ""
+      runs-on:
+        required: false
+        type: string
+        default: macos-26
+      infisical-identity-id:
+        description: The app's iOS release OIDC identity.
+        required: true
+        type: string
+      infisical-signing-project-id:
+        description: Shared Apple signing project (/apple-distribution, /app-store-connect).
+        required: true
+        type: string
+      infisical-application-project-id:
+        description: The project holding the app's provisioning profiles.
+        required: true
+        type: string
+      infisical-profiles-path:
+        required: false
+        type: string
+        default: /app-store
+      infisical-api-url:
+        required: false
+        type: string
+        default: https://secrets.adbsoftwaresolutions.co.uk
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    name: Build and upload
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 60
+    concurrency:
+      group: ios-app-release-${{ github.repository }}-${{ inputs.tag-prefix }}
+      cancel-in-progress: false
+    env:
+      APP_NAME: ${{ inputs.app-name }}
+      BUNDLE_ID: ${{ inputs.bundle-id }}
+      TEAM_ID: ${{ inputs.team-id }}
+      PROFILES: ${{ inputs.profiles }}
+      TAG_PREFIX: ${{ inputs.tag-prefix }}
+    steps:
+      - name: Check the trigger
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/tags/${TAG_PREFIX}"* ]]; then
+            echo "::error::Run this for a pushed tag (refs/tags/${TAG_PREFIX}*), not ${GITHUB_REF}."
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#"${TAG_PREFIX}"}"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is not ${TAG_PREFIX}MAJOR.MINOR.PATCH."
+            exit 1
+          fi
+          {
+            echo "VERSION=${version}"
+            echo "SECRETS_DIR=${RUNNER_TEMP}/release-secrets"
+            echo "DIST=${RUNNER_TEMP}/release-dist"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The commit count plus the run attempt: it rises with every release,
+      # and a re-run doesn't clash with a build already uploaded.
+      - name: Work out the build number
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "BUILD_NUMBER=$(git rev-list --count HEAD).${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+
+      - name: Prepare the project
+        if: inputs.prepare-command != ''
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PREPARE_COMMAND: ${{ inputs.prepare-command }}
+        run: bash -euo pipefail -c "${PREPARE_COMMAND}"
+
+      # Compiled before any credential is on the runner; the export signs it.
+      - name: Archive
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PROJECT: ${{ inputs.project }}
+          SCHEME: ${{ inputs.scheme }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${DIST}"
+          echo "Building ${APP_NAME} ${VERSION} (${BUILD_NUMBER})"
+          xcodebuild archive \
+            -project "${PROJECT}" -scheme "${SCHEME}" -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "${DIST}/app.xcarchive" \
+            MARKETING_VERSION="${VERSION}" CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Install Infisical CLI
+        run: npm install --global @infisical/cli
+
+      - name: Authenticate to Infisical
+        shell: bash
+        env:
+          INFISICAL_API_URL: ${{ inputs.infisical-api-url }}
+        run: |
+          set -euo pipefail
+          oidc_token="$(curl -fsS -G \
+            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            --data-urlencode "audience=https://github.com/${GITHUB_REPOSITORY_OWNER}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r '.value')"
+          access_token="$(curl -fsS -X POST \
+            "${INFISICAL_API_URL}/api/v1/auth/oidc-auth/login" \
+            -H 'Content-Type: application/x-www-form-urlencoded' \
+            --data-urlencode "identityId=${{ inputs.infisical-identity-id }}" \
+            --data-urlencode "jwt=${oidc_token}" | jq -r '.accessToken')"
+          test -n "${access_token}" && test "${access_token}" != "null"
+          echo "::add-mask::${access_token}"
+          {
+            echo "INFISICAL_API_URL=${INFISICAL_API_URL}"
+            echo "INFISICAL_TOKEN=${access_token}"
+            echo "INFISICAL_DISABLE_UPDATE_CHECK=true"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch signing credentials
+        shell: bash
+        env:
+          SIGNING_PROJECT_ID: ${{ inputs.infisical-signing-project-id }}
+          APP_PROJECT_ID: ${{ inputs.infisical-application-project-id }}
+          PROFILES_PATH: ${{ inputs.infisical-profiles-path }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "${SECRETS_DIR}/profiles"
+          # get PROJECT PATH KEY FILE: writes the value to FILE in the secrets
+          # directory and masks it. Values must be non-empty, single-line.
+          # (The mask command goes to the log, never into the file.)
+          get() {
+            local value
+            value="$(infisical secrets get "$3" --projectId="$1" --env=prod --path="$2" --plain --silent)"
+            test -n "${value}" || { echo "::error::$3 is empty or missing in $2"; exit 1; }
+            echo "::add-mask::${value}"
+            printf '%s' "${value}" > "${SECRETS_DIR}/$4"
+          }
+          get "${SIGNING_PROJECT_ID}" /apple-distribution APPLE_DISTRIBUTION_P12_BASE64 distribution.p12.b64
+          get "${SIGNING_PROJECT_ID}" /apple-distribution APPLE_DISTRIBUTION_P12_PASSWORD distribution.password
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_KEY_ID asc-key-id
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_ISSUER_ID asc-issuer-id
+          get "${SIGNING_PROJECT_ID}" /app-store-connect APP_STORE_CONNECT_PRIVATE_KEY_BASE64 asc-key.p8.b64
+          base64 --decode -i "${SECRETS_DIR}/distribution.p12.b64" -o "${SECRETS_DIR}/distribution.p12"
+          base64 --decode -i "${SECRETS_DIR}/asc-key.p8.b64" -o "${SECRETS_DIR}/asc-key.p8"
+          while IFS='=' read -r bundle secret; do
+            [[ -n "${bundle}" ]] || continue
+            if [[ ! "${bundle}" =~ ^[A-Za-z0-9.-]+$ || ! "${secret}" =~ ^[A-Z0-9_]+$ ]]; then
+              echo "::error::profiles needs '<bundle id>=<SECRET_NAME>' lines."
+              exit 1
+            fi
+            get "${APP_PROJECT_ID}" "${PROFILES_PATH}" "${secret}" profile.b64
+            base64 --decode -i "${SECRETS_DIR}/profile.b64" -o "${SECRETS_DIR}/profiles/${bundle}.mobileprovision"
+          done <<< "${PROFILES}"
+          rm -f "${SECRETS_DIR:?}"/*.b64
+
+      - name: Set up signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          keychain="${RUNNER_TEMP}/release-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::${password}"
+          security create-keychain -p "${password}" "${keychain}"
+          echo "SIGNING_KEYCHAIN=${keychain}" >> "$GITHUB_ENV"
+          security set-keychain-settings -lut 3600 "${keychain}"
+          security unlock-keychain -p "${password}" "${keychain}"
+          security import "${SECRETS_DIR}/distribution.p12" -k "${keychain}" \
+            -P "$(cat "${SECRETS_DIR}/distribution.password")" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${password}" "${keychain}" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "${keychain}" $(security list-keychains -d user | tr -d '"')
+          identities="$(security find-identity -v -p codesigning "${keychain}")"
+          grep -q "Apple Distribution" <<< "${identities}" \
+            || { echo "::error::No valid Apple Distribution identity in the certificate."; exit 1; }
+          rm -f "${SECRETS_DIR:?}/distribution.p12" "${SECRETS_DIR:?}/distribution.password"
+
+          # Install the profiles and name them in the export options.
+          options="${DIST}/ExportOptions.plist"
+          plutil -create xml1 "${options}"
+          plutil -insert method -string app-store-connect "${options}"
+          plutil -insert destination -string export "${options}"
+          plutil -insert teamID -string "${TEAM_ID}" "${options}"
+          plutil -insert signingStyle -string manual "${options}"
+          plutil -insert signingCertificate -string "Apple Distribution" "${options}"
+          plutil -insert manageAppVersionAndBuildNumber -bool false "${options}"
+          plutil -insert provisioningProfiles -dictionary "${options}"
+          installed="${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "${installed}"
+          plist="${SECRETS_DIR}/profile.plist"
+          for file in "${SECRETS_DIR}"/profiles/*.mobileprovision; do
+            bundle="$(basename "${file}" .mobileprovision)"
+            security cms -D -i "${file}" > "${plist}"
+            uuid="$(plutil -extract UUID raw "${plist}")"
+            expires="$(plutil -extract ExpirationDate raw "${plist}")"
+            app_id="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "${plist}")"
+            if [[ "${app_id}" != "${TEAM_ID}.${bundle}" ]]; then
+              echo "::error::The profile for ${bundle} is for ${app_id}."
+              exit 1
+            fi
+            if [[ "${expires}" < "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ]]; then
+              echo "::error::The profile for ${bundle} expired on ${expires}."
+              exit 1
+            fi
+            echo "Profile for ${bundle} expires ${expires}"
+            cp "${file}" "${installed}/${uuid}.mobileprovision"
+            # plutil treats the dots in a bundle ID as a path; PlistBuddy doesn't.
+            /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:${bundle} string ${uuid}" "${options}"
+          done
+
+      - name: Sign and export
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -exportArchive -archivePath "${DIST}/app.xcarchive" \
+            -exportOptionsPlist "${DIST}/ExportOptions.plist" -exportPath "${DIST}/export"
+          ipa="$(find "${DIST}/export" -name '*.ipa' -print -quit)"
+          test -n "${ipa}" || { echo "::error::No .ipa was exported."; exit 1; }
+          unzip -q "${ipa}" -d "${DIST}/check"
+          app="$(find "${DIST}/check/Payload" -maxdepth 1 -name '*.app' -print -quit)"
+          codesign --verify --deep --strict "${app}"
+          details="$(codesign --display --verbose=4 "${app}" 2>&1)"
+          grep -q "Authority=Apple Distribution" <<< "${details}" || { echo "::error::Not signed with Apple Distribution."; exit 1; }
+          check() {
+            local actual
+            actual="$(plutil -extract "$1" raw "${app}/Info.plist")"
+            test "${actual}" = "$2" || { echo "::error::$1 is ${actual}, expected $2."; exit 1; }
+          }
+          check CFBundleIdentifier "${BUNDLE_ID}"
+          check CFBundleShortVersionString "${VERSION}"
+          check CFBundleVersion "${BUILD_NUMBER}"
+          echo "IPA=${ipa}" >> "$GITHUB_ENV"
+
+      - name: Upload to App Store Connect
+        shell: bash
+        run: |
+          set -euo pipefail
+          key_id="$(cat "${SECRETS_DIR}/asc-key-id")"
+          export API_PRIVATE_KEYS_DIR="${SECRETS_DIR}/private_keys"
+          mkdir -p "${API_PRIVATE_KEYS_DIR}"
+          mv "${SECRETS_DIR}/asc-key.p8" "${API_PRIVATE_KEYS_DIR}/AuthKey_${key_id}.p8"
+          credentials=(--apiKey "${key_id}" --apiIssuer "$(cat "${SECRETS_DIR}/asc-issuer-id")")
+          xcrun altool --validate-app -f "${IPA}" -t ios "${credentials[@]}"
+          xcrun altool --upload-app -f "${IPA}" -t ios "${credentials[@]}"
+
+      # A record of what was uploaded. Never marked latest: the repository may
+      # also hold a Mac app that updates from releases/latest.
+      - name: Publish the release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            previous="$(git tag --list "${TAG_PREFIX}*" --sort=-version:refname | grep -Fxv "${tag}" | head -n 1 || true)"
+            notes=(--generate-notes)
+            [[ -n "${previous}" ]] && notes+=(--notes-start-tag "${previous}")
+            gh release create "${tag}" --verify-tag --latest=false "${notes[@]}" \
+              --title "${APP_NAME} ${VERSION} (${BUILD_NUMBER})"
+          fi
+          gh release view "${tag}" --json url --jq '.url'
+
+      - name: Clean up signing material
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "${SIGNING_KEYCHAIN}" || true
+          fi
+          rm -rf "${RUNNER_TEMP:?}/release-secrets"
