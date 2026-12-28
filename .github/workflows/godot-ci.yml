@@ -1,0 +1,89 @@
+name: Reusable Godot CI
+
+# Imports a Godot project on a headless Linux runner and runs its tests.
+
+on:
+  workflow_call:
+    inputs:
+      godot-version:
+        description: Godot release, without -stable (e.g. "4.8").
+        required: true
+        type: string
+      test-command:
+        description: >-
+          Runs the tests, in working-directory, with godot on PATH. It must
+          exit non-zero on failure.
+        required: true
+        type: string
+      logs-path:
+        description: Files to keep when the tests fail, relative to the repository root. Empty for none.
+        required: false
+        type: string
+        default: ""
+      working-directory:
+        description: Where project.godot is.
+        required: false
+        type: string
+        default: .
+      timeout-minutes:
+        required: false
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Godot
+        env:
+          GODOT_VERSION: ${{ inputs.godot-version }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          file="Godot_v${GODOT_VERSION}-stable_linux.x86_64"
+          cd "${RUNNER_TEMP}"
+          curl -fsSL --retry 3 -O "${base}/SHA512-SUMS.txt" -O "${base}/${file}.zip"
+          grep " ${file}.zip\$" SHA512-SUMS.txt | sha512sum --check --strict
+          unzip -q "${file}.zip"
+          mkdir -p "${HOME}/.local/bin"
+          mv "${file}" "${HOME}/.local/bin/godot"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Cache imported assets
+        uses: actions/cache@v6
+        with:
+          path: ${{ inputs.working-directory }}/.godot
+          key: godot-${{ inputs.godot-version }}-${{ hashFiles(format('{0}/**/*.import', inputs.working-directory), format('{0}/project.godot', inputs.working-directory)) }}-${{ github.sha }}
+          restore-keys: |
+            godot-${{ inputs.godot-version }}-${{ hashFiles(format('{0}/**/*.import', inputs.working-directory), format('{0}/project.godot', inputs.working-directory)) }}-
+            godot-${{ inputs.godot-version }}-
+
+      - name: Import assets
+        run: timeout 1200 godot --headless --path . --import
+
+      - name: Run the tests
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: bash -c "${TEST_COMMAND}"
+
+      - name: Keep the logs
+        if: failure() && inputs.logs-path != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-logs
+          path: ${{ inputs.logs-path }}
+          retention-days: 7

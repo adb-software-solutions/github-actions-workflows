@@ -35,6 +35,8 @@ These are defaults, not hard requirements. Inputs exist for genuine differences 
 | `devcontainer-ci.yml` | Build a repository devcontainer as a CI smoke test. |
 | `macos-app-release.yml` | For a pushed `v*` tag: build a macOS app, sign it with Developer ID, notarise it, and publish a GitHub release with a DMG and, for Sparkle apps, an update zip and `appcast.xml`. |
 | `android-app-release.yml` | For a pushed version tag: build a signed Android release APK with the upload key from Infisical, check its certificate and version, and publish a GitHub release with the APK. |
+| `godot-ci.yml` | Import a Godot project on a headless runner and run its tests. |
+| `godot-release.yml` | Build a Godot game for Windows, Linux and macOS and, for a pushed `v*` tag, sign and notarise the Mac app and publish them all as a GitHub release. |
 
 ## macOS app releases
 
@@ -76,6 +78,53 @@ Infisical (env `prod`):
 | the app's project | `/sparkle` | `SPARKLE_ED_PRIVATE_KEY` (from `generate_keys -x`) |
 
 Each Mac app gets a release identity from adb-iac (`macos_release` on its project), bound to the app repository, `refs/tags/v*` and this workflow, with Viewer on the shared signing project and its own project.
+
+Apps built somewhere else can skip the build here: `app-artifact` names an artifact from an earlier job in the same run, which is unpacked into `app-artifact/`, so the build command only has to unpack and sign it. `file-name` sets the start of the download names when `app-name` has spaces.
+
+## Godot games
+
+`godot-ci.yml` runs a project's tests:
+
+```yaml
+jobs:
+  test:
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/godot-ci.yml@<sha>
+    with:
+      godot-version: "4.8"
+      test-command: tests/run.sh
+      logs-path: logs/
+```
+
+`godot-release.yml` builds and releases the game:
+
+```yaml
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/godot-release.yml@<sha>
+    with:
+      app-name: Example Game
+      file-name: example-game
+      godot-version: "4.8"
+      infisical-identity-id: <game release identity>
+      infisical-signing-project-id: <adb-apple-signing>
+```
+
+The game needs an `export_presets.cfg` with presets called `Windows`, `Linux` and `macOS` (inputs rename them; an empty name skips that platform). The macOS preset exports arm64, so the project needs `rendering/textures/vram_compression/import_etc2_astc=true`, and its `application/short_version` and `application/version` keys must be present, as the workflow fills them in from the tag and commit count.
+
+All three platforms are exported on one Linux runner, and the Linux build is started headless to catch missing files. For a tag, the builds go on a draft release, `macos-app-release.yml` signs, notarises and adds the Mac DMG, and the release is published once everything is there. Run it on a branch (`workflow_dispatch`) to get unsigned builds as artifacts without releasing anything. Windows builds are not signed, so SmartScreen warns about them.
+
+The game gets its release identity from adb-iac (`macos_release` on its project), the same as any Mac app: the signing job runs from `macos-app-release.yml`, which is what the identity is bound to. Games in C# or with native extensions would also need entitlements, which this doesn't support yet.
 
 ## Android app releases
 
