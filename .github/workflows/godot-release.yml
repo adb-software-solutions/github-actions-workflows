@@ -1,0 +1,322 @@
+name: Reusable Godot Game Release
+
+# Builds a Godot game for Windows, Linux and macOS and, for a pushed version
+# tag (v1.2.3), publishes it as a GitHub release.
+#
+# Every platform is exported on one Linux runner. The Mac app is then signed,
+# notarised and packed by macos-app-release.yml, which is the only job that
+# sees credentials. Run on anything but a tag, it stops after the export and
+# leaves the unsigned builds as artifacts, which is how to try it.
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: >-
+          The game's name, used for the Mac app, the DMG and the release title.
+          Leave out characters file names can't hold, such as a colon.
+        required: true
+        type: string
+      file-name:
+        description: Start of the download names, without spaces (e.g. nicked-wrong-island).
+        required: true
+        type: string
+      godot-version:
+        description: Godot release, without -stable (e.g. "4.8").
+        required: true
+        type: string
+      windows-preset:
+        description: Export preset names in export_presets.cfg. Empty skips the platform.
+        required: false
+        type: string
+        default: Windows
+      linux-preset:
+        required: false
+        type: string
+        default: Linux
+      macos-preset:
+        required: false
+        type: string
+        default: macOS
+      working-directory:
+        description: Where project.godot is.
+        required: false
+        type: string
+        default: .
+      infisical-identity-id:
+        description: The game's macOS release identity. Needed for tags when macos-preset is set.
+        required: false
+        type: string
+        default: ""
+      infisical-signing-project-id:
+        description: Shared Apple signing project.
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    name: Export
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      APP_NAME: ${{ inputs.app-name }}
+      FILE_NAME: ${{ inputs.file-name }}
+      WINDOWS_PRESET: ${{ inputs.windows-preset }}
+      LINUX_PRESET: ${{ inputs.linux-preset }}
+      MACOS_PRESET: ${{ inputs.macos-preset }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Work out the version
+        env:
+          IDENTITY_ID: ${{ inputs.infisical-identity-id }}
+        run: |
+          set -euo pipefail
+          version="0.0.0-dev"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            if [[ "${GITHUB_REF_NAME}" != v* || ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} is not vMAJOR.MINOR.PATCH[-prerelease]."
+              exit 1
+            fi
+            if [[ -n "${MACOS_PRESET}" && -z "${IDENTITY_ID}" ]]; then
+              echo "::error::Releasing the Mac app needs infisical-identity-id."
+              exit 1
+            fi
+          fi
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+
+      - name: Install Godot
+        env:
+          GODOT_VERSION: ${{ inputs.godot-version }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          file="Godot_v${GODOT_VERSION}-stable_linux.x86_64"
+          cd "${RUNNER_TEMP}"
+          curl -fsSL --retry 3 -O "${base}/SHA512-SUMS.txt" -O "${base}/${file}.zip"
+          grep " ${file}.zip\$" SHA512-SUMS.txt | sha512sum --check --strict
+          unzip -q "${file}.zip"
+          mkdir -p "${HOME}/.local/bin"
+          mv "${file}" "${HOME}/.local/bin/godot"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Cache export templates
+        id: templates
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/godot/export_templates
+          key: godot-templates-${{ inputs.godot-version }}-desktop-x86_64
+
+      # The archive holds every platform and is over 1 GB; keep the three used here.
+      - name: Install export templates
+        if: steps.templates.outputs.cache-hit != 'true'
+        env:
+          GODOT_VERSION: ${{ inputs.godot-version }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          file="Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          dir="${HOME}/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          cd "${RUNNER_TEMP}"
+          curl -fsSL --retry 3 -O "${base}/SHA512-SUMS.txt" -O "${base}/${file}"
+          grep " ${file}\$" SHA512-SUMS.txt | sha512sum --check --strict
+          mkdir -p "${dir}"
+          unzip -q -j "${file}" templates/version.txt templates/macos.zip \
+            templates/windows_release_x86_64.exe templates/linux_release.x86_64 -d "${dir}"
+          rm "${file}"
+
+      - name: Cache imported assets
+        uses: actions/cache@v6
+        with:
+          path: ${{ inputs.working-directory }}/.godot
+          key: godot-${{ inputs.godot-version }}-${{ hashFiles(format('{0}/**/*.import', inputs.working-directory), format('{0}/project.godot', inputs.working-directory)) }}-${{ github.sha }}
+          restore-keys: |
+            godot-${{ inputs.godot-version }}-${{ hashFiles(format('{0}/**/*.import', inputs.working-directory), format('{0}/project.godot', inputs.working-directory)) }}-
+            godot-${{ inputs.godot-version }}-
+
+      - name: Import assets
+        run: timeout 1200 godot --headless --path . --import
+
+      - name: Set the version
+        run: |
+          set -euo pipefail
+          BUILD_NUMBER="$(git rev-list --count HEAD)" python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          values = {
+              "application/short_version": version,
+              "application/version": os.environ["BUILD_NUMBER"],
+              "application/file_version": version.split("-")[0] + ".0",
+              "application/product_version": version.split("-")[0] + ".0",
+          }
+          presets = Path("export_presets.cfg")
+          text = presets.read_text()
+          for key, value in values.items():
+              text = re.sub(rf'^{key}=".*"$', f'{key}="{value}"', text, flags=re.M)
+          presets.write_text(text)
+          PY
+
+      - name: Export
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/export"
+          mkdir -p "${out}/packages" "${out}/macos" "${out}/mac"
+          # export PRESET FILE: Godot can log errors and still exit 0, so check both.
+          export_game() {
+            local log="${RUNNER_TEMP}/export.log"
+            echo "::group::$1"
+            timeout 900 godot --headless --path . --export-release "$1" "$2" 2>&1 | tee "${log}"
+            echo "::endgroup::"
+            test -s "$2" || { echo "::error::$1 export made no file."; exit 1; }
+            if grep -qE 'SCRIPT ERROR|Parse Error|Export of project .* failed' "${log}"; then
+              echo "::error::$1 export logged errors."
+              exit 1
+            fi
+          }
+          if [[ -n "${WINDOWS_PRESET}" ]]; then
+            mkdir -p "${out}/windows/${FILE_NAME}"
+            export_game "${WINDOWS_PRESET}" "${out}/windows/${FILE_NAME}/${FILE_NAME}.exe"
+            (cd "${out}/windows" && zip -qr "${out}/packages/${FILE_NAME}-${VERSION}-windows.zip" "${FILE_NAME}")
+          fi
+          if [[ -n "${LINUX_PRESET}" ]]; then
+            mkdir -p "${out}/linux/${FILE_NAME}"
+            export_game "${LINUX_PRESET}" "${out}/linux/${FILE_NAME}/${FILE_NAME}.x86_64"
+            chmod +x "${out}/linux/${FILE_NAME}/${FILE_NAME}.x86_64"
+            tar -C "${out}/linux" -czf "${out}/packages/${FILE_NAME}-${VERSION}-linux.tar.gz" "${FILE_NAME}"
+          fi
+          if [[ -n "${MACOS_PRESET}" ]]; then
+            # A bundle, not a zip: this way the file name is app-name, whatever the project is called.
+            export_game "${MACOS_PRESET}" "${out}/mac/${APP_NAME}.app"
+            test -f "${out}/mac/${APP_NAME}.app/Contents/Info.plist" || {
+              echo "::error::The Mac export is not an app bundle."
+              exit 1
+            }
+            (cd "${out}/mac" && zip -qry "${out}/macos/app.zip" "${APP_NAME}.app")
+          fi
+          ls -lh "${out}/packages" "${out}/macos"
+          echo "OUT=${out}" >> "${GITHUB_ENV}"
+
+      - name: Start the Linux build
+        if: inputs.linux-preset != ''
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/start.log"
+          timeout 300 "${OUT}/linux/${FILE_NAME}/${FILE_NAME}.x86_64" --headless --quit-after 600 2>&1 | tee "${log}"
+          if grep -qE 'SCRIPT ERROR|^ERROR: (Failed|Cannot|Resource)' "${log}"; then
+            echo "::error::The exported game logged errors while starting."
+            exit 1
+          fi
+
+      - name: Keep the Windows and Linux builds
+        if: inputs.windows-preset != '' || inputs.linux-preset != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: godot-packages
+          path: ${{ env.OUT }}/packages/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Keep the Mac app
+        if: inputs.macos-preset != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: godot-macos-app
+          path: ${{ env.OUT }}/macos/app.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  # A draft until every platform is attached, so releases/latest is never half there.
+  draft:
+    name: Draft the release
+    needs: export
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      APP_NAME: ${{ inputs.app-name }}
+    steps:
+      - name: Fetch the builds
+        if: inputs.windows-preset != '' || inputs.linux-preset != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: godot-packages
+          path: packages
+
+      - name: Create the draft
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          prerelease=false
+          [[ "${tag}" == *-* ]] && prerelease=true
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            gh release create "${tag}" --verify-tag --draft --generate-notes \
+              --title "${APP_NAME} ${tag#v}" --prerelease="${prerelease}"
+          fi
+          if [[ -d packages ]]; then
+            gh release upload "${tag}" packages/* --clobber
+          fi
+
+  macos:
+    name: macOS
+    needs: draft
+    if: inputs.macos-preset != ''
+    permissions:
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/macos-app-release.yml
+    with:
+      app-name: ${{ inputs.app-name }}
+      file-name: ${{ inputs.file-name }}
+      app-path: dist/${{ inputs.app-name }}.app
+      app-artifact: godot-macos-app
+      build-command: >-
+        ditto -x -k app-artifact/app.zip dist &&
+        codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP_PATH"
+      sparkle: false
+      infisical-identity-id: ${{ inputs.infisical-identity-id }}
+      infisical-signing-project-id: ${{ inputs.infisical-signing-project-id }}
+
+  publish:
+    name: Publish
+    needs: [draft, macos]
+    if: ${{ !cancelled() && needs.draft.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ "${tag}" == *-* ]]; then
+            gh release edit "${tag}" --draft=false
+          else
+            gh release edit "${tag}" --draft=false --latest
+          fi
+          gh release view "${tag}" --json url --jq '.url'

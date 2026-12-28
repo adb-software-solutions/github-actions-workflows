@@ -29,6 +29,19 @@ on:
         required: false
         type: string
         default: scripts/build-app.sh --release
+      app-artifact:
+        description: >-
+          Artifact from an earlier job in the same run to unpack into
+          app-artifact/ before the build command, for apps that are built
+          elsewhere and only need signing here (e.g. Godot games).
+        required: false
+        type: string
+        default: ""
+      file-name:
+        description: Start of the DMG and zip file names. Defaults to app-name; set it when that has spaces.
+        required: false
+        type: string
+        default: ""
       runs-on:
         required: false
         type: string
@@ -75,6 +88,7 @@ jobs:
       cancel-in-progress: false
     env:
       APP_NAME: ${{ inputs.app-name }}
+      FILE_NAME: ${{ inputs.file-name || inputs.app-name }}
       APP_PATH: ${{ inputs.app-path }}
       SPARKLE: ${{ inputs.sparkle }}
     steps:
@@ -105,6 +119,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Fetch the built app
+        if: inputs.app-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.app-artifact }}
+          path: app-artifact
 
       - name: Install Infisical CLI
         run: npm install --global @infisical/cli
@@ -240,11 +261,11 @@ jobs:
           spctl --assess --type execute --verbose=2 "${APP_PATH}"
 
           # Zip for Sparkle updates (the stapled app).
-          zip_name="${APP_NAME}-${VERSION}.zip"
+          zip_name="${FILE_NAME}-${VERSION}.zip"
           ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${dist}/${zip_name}"
 
           # DMG to install from: the app and an Applications link.
-          dmg_name="${APP_NAME}-${VERSION}.dmg"
+          dmg_name="${FILE_NAME}-${VERSION}.dmg"
           staging="${RUNNER_TEMP}/dmg-staging"
           mkdir -p "${staging}"
           ditto "${APP_PATH}" "${staging}/$(basename "${APP_PATH}")"
