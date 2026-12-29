@@ -107,6 +107,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write # deletes the build artifacts once they are on the release
   contents: write
   id-token: write
 
@@ -123,7 +124,7 @@ jobs:
 
 The game needs an `export_presets.cfg` with presets called `Windows`, `Linux` and `macOS` (inputs rename them; an empty name skips that platform). The macOS preset exports arm64, so the project needs `rendering/textures/vram_compression/import_etc2_astc=true`, and its `application/short_version` and `application/version` keys must be present, as the workflow fills them in from the tag and commit count.
 
-All three platforms are exported on one Linux runner, and the Linux build is started headless to catch missing files. For a tag, the builds go on a draft release, `macos-app-release.yml` signs, notarises and adds the Mac DMG, and the release is published once everything is there. Run it on a branch (`workflow_dispatch`) to get unsigned builds as artifacts without releasing anything. Windows builds are not signed, so SmartScreen warns about them.
+All three platforms are exported on one Linux runner, and the Linux build is started headless to catch missing files. For a tag, the builds go on a draft release, `macos-app-release.yml` signs, notarises and adds the Mac DMG, and the release is published once everything is there. Run it on a branch (`workflow_dispatch`) to get unsigned builds as artifacts, kept for three days, without releasing anything. A release deletes its artifacts once it is published; if it fails, they stay for a day so the failed jobs can be re-run. Windows builds are not signed, so SmartScreen warns about them.
 
 The game gets its release identity from adb-iac (`macos_release` on its project), the same as any Mac app: the signing job runs from `macos-app-release.yml`, which is what the identity is bound to. Games in C# or with native extensions would also need entitlements, which this doesn't support yet.
 
