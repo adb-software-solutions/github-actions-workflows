@@ -34,7 +34,7 @@ These are defaults, not hard requirements. Inputs exist for genuine differences 
 | `deploy-application.yml` | Build the application's images from the deploy commit (optional), then authenticate through OIDC, obtain deployment credentials/secrets from Infisical, and invoke `adb-deploy`. |
 | `devcontainer-ci.yml` | Build a repository devcontainer as a CI smoke test. |
 | `macos-app-release.yml` | For a pushed `v*` tag: build a macOS app, sign it with Developer ID, notarise it, and publish a GitHub release with a DMG and, for Sparkle apps, an update zip and `appcast.xml`. |
-| `ios-app-release.yml` | For a pushed version tag: build an iOS app, sign it for the App Store with the shared Apple Distribution certificate, and upload it to App Store Connect (TestFlight). |
+| `ios-app-release.yml` | For a pushed version tag: build an iOS or tvOS app, sign it for the App Store with the shared Apple Distribution certificate, and upload it to App Store Connect (TestFlight). |
 | `android-app-release.yml` | For a pushed version tag: build a signed Android release APK with the upload key from Infisical, check its certificate and version, and publish a GitHub release with the APK. |
 | `godot-ci.yml` | Import a Godot project on a headless runner and run its tests. |
 | `godot-release.yml` | Build a Godot game for Windows, Linux and macOS and, for a pushed `v*` tag, sign and notarise the Mac app and publish them all as a GitHub release. |
@@ -130,7 +130,7 @@ The game gets its release identity from adb-iac (`macos_release` on its project)
 
 ## iOS app releases
 
-`ios-app-release.yml` uploads an iPhone/iPad app to App Store Connect from a version tag. The build then appears in TestFlight; submitting it for review stays a manual step. The caller:
+`ios-app-release.yml` uploads an iPhone/iPad or Apple TV app to App Store Connect from a version tag. The build then appears in TestFlight; submitting it for review stays a manual step. The caller:
 
 ```yaml
 name: iOS Release
@@ -163,7 +163,11 @@ jobs:
 
 The tag is `<tag-prefix>MAJOR.MINOR.PATCH`. It sets `MARKETING_VERSION`; `CURRENT_PROJECT_VERSION` is the commit count plus the run attempt (`120.1`), so it rises with each release and a re-run never repeats an uploaded build number. `prepare-command` runs first, for projects that generate their `.xcodeproj`.
 
-The app is compiled before any credential is fetched, then signed when it is exported. An unsigned archive holds no entitlements, so an app with its own (app groups, iCloud, push) needs that step changed first. The workflow refuses a profile that has expired or belongs to another bundle ID, and an app whose signature, bundle ID, version or build number is wrong.
+The app is compiled before any credential is fetched, then signed when it is exported. An unsigned archive holds no entitlements, so an app with its own (associated domains, app groups, iCloud, push) must pass its file as `entitlements`; the signed app is checked for them. That covers the app itself, not its extensions.
+
+For an Apple TV app set `platform: tvos` and use a tvOS App Store profile. An app on both platforms can call the workflow once for each from the same tag, with a matrix.
+
+The workflow refuses a profile that has expired or belongs to another bundle ID, and an app whose signature, bundle ID, version or build number is wrong.
 
 It also makes a GitHub release with notes, never marked latest: a Mac app in the same repository updates from `releases/latest`.
 

@@ -1,6 +1,6 @@
 name: Reusable iOS App Release
 
-# Builds an iOS app for a pushed version tag (v1.2.3, or another tag prefix),
+# Builds an iOS or tvOS app for a pushed version tag (v1.2.3, or another tag prefix),
 # signs it for the App Store and uploads it to App Store Connect, where it
 # appears in TestFlight. Submitting a build for review stays a person's
 # decision in App Store Connect.
@@ -31,6 +31,19 @@ on:
       scheme:
         required: true
         type: string
+      platform:
+        description: ios (iPhone and iPad) or tvos (Apple TV).
+        required: false
+        type: string
+        default: ios
+      entitlements:
+        description: >-
+          Path of the app's entitlements file, relative to working-directory.
+          Needed if the app has capabilities such as associated domains: the
+          archive is built unsigned, so they would be lost otherwise.
+        required: false
+        type: string
+        default: ""
       profiles:
         description: >-
           One "<bundle id>=<Infisical secret name>" per line, for the app and
@@ -87,7 +100,7 @@ jobs:
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
     concurrency:
-      group: ios-app-release-${{ github.repository }}-${{ inputs.tag-prefix }}
+      group: ios-app-release-${{ github.repository }}-${{ inputs.tag-prefix }}-${{ inputs.platform }}
       cancel-in-progress: false
     env:
       APP_NAME: ${{ inputs.app-name }}
@@ -95,6 +108,7 @@ jobs:
       TEAM_ID: ${{ inputs.team-id }}
       PROFILES: ${{ inputs.profiles }}
       TAG_PREFIX: ${{ inputs.tag-prefix }}
+      PLATFORM: ${{ inputs.platform }}
     steps:
       - name: Check the trigger
         shell: bash
@@ -109,7 +123,17 @@ jobs:
             echo "::error::Tag ${GITHUB_REF_NAME} is not ${TAG_PREFIX}MAJOR.MINOR.PATCH."
             exit 1
           fi
+          case "${PLATFORM}" in
+            ios) destination="generic/platform=iOS" upload_type=ios ;;
+            tvos) destination="generic/platform=tvOS" upload_type=appletvos ;;
+            *)
+              echo "::error::platform is ${PLATFORM}, expected ios or tvos."
+              exit 1
+              ;;
+          esac
           {
+            echo "DESTINATION=${destination}"
+            echo "UPLOAD_TYPE=${upload_type}"
             echo "VERSION=${version}"
             echo "SECRETS_DIR=${RUNNER_TEMP}/release-secrets"
             echo "DIST=${RUNNER_TEMP}/release-dist"
@@ -150,10 +174,25 @@ jobs:
           echo "Building ${APP_NAME} ${VERSION} (${BUILD_NUMBER})"
           xcodebuild archive \
             -project "${PROJECT}" -scheme "${SCHEME}" -configuration Release \
-            -destination 'generic/platform=iOS' \
+            -destination "${DESTINATION}" \
             -archivePath "${DIST}/app.xcarchive" \
             MARKETING_VERSION="${VERSION}" CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
             CODE_SIGNING_ALLOWED=NO
+
+      # The export keeps the entitlements the archived app is signed with, so
+      # give it an ad-hoc signature carrying them.
+      - name: Add the entitlements
+        if: inputs.entitlements != ''
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          ENTITLEMENTS: ${{ inputs.entitlements }}
+        run: |
+          set -euo pipefail
+          plutil -lint "${ENTITLEMENTS}"
+          cp "${ENTITLEMENTS}" "${DIST}/expected.entitlements"
+          app="$(find "${DIST}/app.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)"
+          codesign --force --sign - --entitlements "${ENTITLEMENTS}" "${app}"
 
       - name: Install Infisical CLI
         run: npm install --global @infisical/cli
@@ -294,6 +333,17 @@ jobs:
           check CFBundleIdentifier "${BUNDLE_ID}"
           check CFBundleShortVersionString "${VERSION}"
           check CFBundleVersion "${BUILD_NUMBER}"
+          if [[ -f "${DIST}/expected.entitlements" ]]; then
+            codesign --display --entitlements - --xml "${app}" > "${DIST}/signed.entitlements" 2>/dev/null
+            python3 - "${DIST}/expected.entitlements" "${DIST}/signed.entitlements" <<'PYTHON'
+          import plistlib, sys
+
+          expected, signed = (plistlib.load(open(path, "rb")) for path in sys.argv[1:])
+          wrong = [key for key, value in expected.items() if signed.get(key) != value]
+          if wrong:
+              sys.exit(f"::error::Missing or changed entitlements: {', '.join(wrong)}")
+          PYTHON
+          fi
           echo "IPA=${ipa}" >> "$GITHUB_ENV"
 
       - name: Upload to App Store Connect
@@ -305,8 +355,8 @@ jobs:
           mkdir -p "${API_PRIVATE_KEYS_DIR}"
           mv "${SECRETS_DIR}/asc-key.p8" "${API_PRIVATE_KEYS_DIR}/AuthKey_${key_id}.p8"
           credentials=(--apiKey "${key_id}" --apiIssuer "$(cat "${SECRETS_DIR}/asc-issuer-id")")
-          xcrun altool --validate-app -f "${IPA}" -t ios "${credentials[@]}"
-          xcrun altool --upload-app -f "${IPA}" -t ios "${credentials[@]}"
+          xcrun altool --validate-app -f "${IPA}" -t "${UPLOAD_TYPE}" "${credentials[@]}"
+          xcrun altool --upload-app -f "${IPA}" -t "${UPLOAD_TYPE}" "${credentials[@]}"
 
       # A record of what was uploaded. Never marked latest: the repository may
       # also hold a Mac app that updates from releases/latest.
@@ -321,8 +371,10 @@ jobs:
             previous="$(git tag --list "${TAG_PREFIX}*" --sort=-version:refname | grep -Fxv "${tag}" | head -n 1 || true)"
             notes=(--generate-notes)
             [[ -n "${previous}" ]] && notes+=(--notes-start-tag "${previous}")
+            # Another platform's job for the same tag may have just made it.
             gh release create "${tag}" --verify-tag --latest=false "${notes[@]}" \
-              --title "${APP_NAME} ${VERSION} (${BUILD_NUMBER})"
+              --title "${APP_NAME} ${VERSION} (${BUILD_NUMBER})" ||
+              gh release view "${tag}" >/dev/null
           fi
           gh release view "${tag}" --json url --jq '.url'
 
