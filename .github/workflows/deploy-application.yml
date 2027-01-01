@@ -71,6 +71,13 @@ on:
       infisical-infrastructure-project-id:
         type: string
         required: true
+      linear-release:
+        description: >-
+          Record each successful deploy as a release in Linear. Needs
+          LINEAR_RELEASE_ACCESS_KEY, the access key of a continuous release
+          pipeline, in the application's Infisical project (prod, /).
+        type: boolean
+        default: false
       infisical-api-url:
         type: string
         default: https://secrets.adbsoftwaresolutions.co.uk
@@ -552,6 +559,74 @@ jobs:
           rm -f ~/.ssh/id_ed25519
           rm -rf "${RUNNER_TEMP}/adb-migration"
           rm -rf "${RUNNER_TEMP}/iac-inventory"
+
+  # Opt-in, and it can't change the run's result. A redeploy or rollback by
+  # image tag ships nothing new, so it isn't recorded.
+  linear-release:
+    name: Record Linear release
+    needs: [plan, deploy]
+    if: >-
+      !cancelled() && inputs.linear-release && inputs.operation == 'deploy'
+      && inputs.image-tag == '' && needs.deploy.result == 'success'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      # Linear finds the issues in every commit since the last release.
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Infisical CLI
+        run: npm install --global @infisical/cli
+
+      - name: Authenticate to Infisical
+        shell: bash
+        env:
+          INFISICAL_API_URL: ${{ inputs.infisical-api-url }}
+        run: |
+          set -euo pipefail
+          oidc_token="$(curl -fsS -G \
+            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            --data-urlencode "audience=https://github.com/${GITHUB_REPOSITORY_OWNER}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r '.value')"
+          access_token="$(curl -fsS -X POST \
+            "${INFISICAL_API_URL}/api/v1/auth/oidc-auth/login" \
+            -H 'Content-Type: application/x-www-form-urlencoded' \
+            --data-urlencode "identityId=${{ inputs.infisical-identity-id }}" \
+            --data-urlencode "jwt=${oidc_token}" | jq -r '.accessToken')"
+          test -n "${access_token}" && test "${access_token}" != "null"
+          echo "::add-mask::${access_token}"
+          {
+            echo "INFISICAL_API_URL=${INFISICAL_API_URL}"
+            echo "INFISICAL_TOKEN=${access_token}"
+            echo "INFISICAL_DISABLE_UPDATE_CHECK=true"
+          } >> "$GITHUB_ENV"
+
+      - name: Read the pipeline access key
+        id: linear
+        shell: bash
+        env:
+          APPLICATION_PROJECT: ${{ inputs.infisical-application-project-id }}
+        run: |
+          set -euo pipefail
+          key="$(infisical secrets get LINEAR_RELEASE_ACCESS_KEY \
+            --projectId="${APPLICATION_PROJECT}" \
+            --env=prod --path=/ --plain --silent 2>/dev/null)" || key=""
+          if [[ -z "${key}" ]]; then
+            echo "::warning::LINEAR_RELEASE_ACCESS_KEY is not set in the application's Infisical project (prod, /); not recording a Linear release."
+            exit 0
+          fi
+          echo "::add-mask::${key}"
+          echo "key=${key}" >> "$GITHUB_OUTPUT"
+
+      - name: Record the release
+        if: steps.linear.outputs.key != ''
+        uses: linear/linear-release-action@eaf8d4045a5a3c93622c61803982954f17206b2f # v0.18.6
+        with:
+          access_key: ${{ steps.linear.outputs.key }}
+          links: Deploy run=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   # Post the result to Slack, using the webhook in the deployment bootstrap
   # project (prod, /slack). Never changes the run's result: without the secret,

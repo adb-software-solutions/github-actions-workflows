@@ -456,6 +456,18 @@ The message gives the application, the result (deployed, image build failed, fai
 
 The job cannot change the run's result. Without the secret, or when Infisical or Slack fails, it only leaves a warning.
 
+## Linear releases
+
+Set `linear-release: true` to record each successful deploy as a release in Linear, with the issues it ships. It is off unless a caller asks for it.
+
+1. Create a continuous release pipeline in Linear and generate its access key.
+2. Store the key as `LINEAR_RELEASE_ACCESS_KEY` in the application's Infisical project (prod, `/`).
+3. Set `linear-release: true` in the caller.
+
+Linear finds issues by reading the commits since the last release. Rebase merges keep no link to the pull request, so a commit needs to name its issue, such as `Fixes ABC-123` in its body. The first release only looks at the newest commit.
+
+Redeploys and rollbacks by image tag are not recorded. The job cannot change the run's result: without the key, or when Linear fails, the deploy still succeeds.
+
 ## Versioning
 
 Feature branches may be used while developing or testing a workflow. Production callers should use a stable release tag such as `@v1`; use an immutable commit SHA where maximum reproducibility and supply-chain protection are required.
