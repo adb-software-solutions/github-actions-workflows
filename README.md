@@ -89,7 +89,7 @@ Apps built somewhere else can skip the build here: `app-artifact` names an artif
 ```yaml
 jobs:
   test:
-    uses: adb-software-solutions/github-actions-workflows/.github/workflows/godot-ci.yml@<sha>
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/godot-ci.yml@v1
     with:
       godot-version: "4.8"
       test-command: tests/run.sh
@@ -113,7 +113,7 @@ permissions:
 
 jobs:
   release:
-    uses: adb-software-solutions/github-actions-workflows/.github/workflows/godot-release.yml@<sha>
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/godot-release.yml@v1
     with:
       app-name: Example Game
       file-name: example-game
@@ -145,7 +145,7 @@ permissions:
 
 jobs:
   release:
-    uses: adb-software-solutions/github-actions-workflows/.github/workflows/ios-app-release.yml@<sha>
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/ios-app-release.yml@v1
     with:
       app-name: ExampleApp
       bundle-id: com.example.app
@@ -198,7 +198,7 @@ permissions:
 
 jobs:
   release:
-    uses: adb-software-solutions/github-actions-workflows/.github/workflows/android-app-release.yml@<sha>
+    uses: adb-software-solutions/github-actions-workflows/.github/workflows/android-app-release.yml@v1
     with:
       app-name: ExampleApp
       certificate-sha256: <SHA-256 of the upload certificate>
